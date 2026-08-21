@@ -23,31 +23,78 @@ jobs:
           echo '=== HTTPS HEAD ==='
           curl -sSIL --max-time 20 https://ingoman.ru/ | head -60 || true
 
-      - name: Public API discovery
+      - name: Fetch OpenAPI
         shell: bash
         run: |
-          set -u
-          paths=(
-            '/'
-            '/api/v1/agents/list?my_agents=true'
-            '/auth/refresh'
-            '/openapi.json'
-            '/docs'
-            '/redoc'
-            '/swagger.json'
-            '/api/openapi.json'
-            '/api/docs'
-            '/api/v1/openapi.json'
-            '/api/v1/docs'
-            '/api/v1/swagger.json'
-          )
-          for p in "${paths[@]}"; do
-            echo
-            echo "===== ${p} ====="
-            tmp=$(mktemp)
-            code=$(curl -sS --max-time 25 -o "$tmp" -w '%{http_code}' "https://ingoman.ru${p}" || true)
-            echo "HTTP ${code}"
-            head -c 16000 "$tmp" || true
-            echo
-            rm -f "$tmp"
-          done
+          set -euo pipefail
+          mkdir -p evidence
+          curl -fsS --max-time 60 https://ingoman.ru/openapi.json -o evidence/ingoman-openapi.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path('evidence/ingoman-openapi.json')
+          spec=json.loads(p.read_text())
+          print('title=',spec.get('info',{}).get('title'))
+          print('version=',spec.get('info',{}).get('version'))
+          print('paths=',len(spec.get('paths',{})))
+          print('schemas=',len(spec.get('components',{}).get('schemas',{})))
+          interesting=[]
+          keys=('agent','run','invoke','execute','session','a2a','flow','chat','skill','tool')
+          for path,methods in spec.get('paths',{}).items():
+              if any(k in path.lower() for k in keys):
+                  interesting.append((path, sorted(m.upper() for m in methods if m.lower() in {'get','post','put','patch','delete'})))
+          for path, methods in interesting:
+              print(f"{','.join(methods):20s} {path}")
+          Path('evidence/interesting-paths.txt').write_text('\n'.join(f"{','.join(m)} {p}" for p,m in interesting))
+          PY
+
+      - name: Extract agent/run contract summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          spec=json.loads(Path('evidence/ingoman-openapi.json').read_text())
+          paths=spec['paths']
+          schemas=spec.get('components',{}).get('schemas',{})
+          wanted=[]
+          for path, methods in paths.items():
+              if any(k in path.lower() for k in ('agent','run','invoke','execute','a2a','session')):
+                  wanted.append(path)
+          out={'paths':{}, 'schemas':{}}
+          refs=set()
+          def walk(x):
+              if isinstance(x,dict):
+                  r=x.get('$ref')
+                  if isinstance(r,str) and r.startswith('#/components/schemas/'):
+                      refs.add(r.rsplit('/',1)[-1])
+                  for v in x.values(): walk(v)
+              elif isinstance(x,list):
+                  for v in x: walk(v)
+          for path in wanted:
+              out['paths'][path]=paths[path]
+              walk(paths[path])
+          queue=list(refs)
+          seen=set()
+          while queue:
+              name=queue.pop()
+              if name in seen or name not in schemas: continue
+              seen.add(name)
+              out['schemas'][name]=schemas[name]
+              before=set(refs)
+              walk(schemas[name])
+              queue.extend(refs-before)
+          Path('evidence/agent-run-contract.json').write_text(json.dumps(out,ensure_ascii=False,indent=2))
+          print('contract_paths=',len(out['paths']))
+          print('contract_schemas=',len(out['schemas']))
+          for name in sorted(out['schemas']):
+              print('schema',name)
+          PY
+
+      - name: Upload public OpenAPI evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ingoman-public-openapi
+          path: evidence/
+          retention-days: 1
