@@ -1,0 +1,128 @@
+name: GPT encrypted IMAN fleet validator
+
+on:
+  push:
+    branches:
+      - gpt-fleet-live
+    paths:
+      - '.github/workflows/gpt-fleet-validate.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  validate-fleet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BRANCH: gpt-fleet-live
+      IMAN_URL: https://ingoman.ru
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gpt-fleet-live
+
+      - name: Create one-run encryption identity
+        id: identity
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          openssl req -x509 -newkey rsa:4096 -sha256 -nodes \
+            -keyout /tmp/fleet-private.pem -out /tmp/fleet-cert.pem \
+            -days 1 -subj "/CN=gpt-fleet-${GITHUB_RUN_ID}" >/dev/null 2>&1
+          cert_b64="$(base64 -w0 /tmp/fleet-cert.pem)"
+          payload="$(jq -nc --arg message 'publish ephemeral fleet certificate [skip ci]' --arg content "$cert_b64" --arg branch "$BRANCH" '{message:$message,content:$content,branch:$branch}')"
+          gh api --method PUT "repos/${GITHUB_REPOSITORY}/contents/.gpt-fleet/cert-${GITHUB_RUN_ID}.pem" --input - <<<"$payload" >/dev/null
+          echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          echo "Published ephemeral certificate for run ${GITHUB_RUN_ID}; private key remains only in runner /tmp."
+
+      - name: Wait for encrypted fleet envelope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          found=0
+          for _ in $(seq 1 150); do
+            if gh api "repos/${GITHUB_REPOSITORY}/contents/.gpt-fleet/envelope-${GITHUB_RUN_ID}.json?ref=${BRANCH}" > /tmp/envelope-meta.json 2>/dev/null; then
+              jq -r .content /tmp/envelope-meta.json | tr -d '\n' | base64 -d > /tmp/envelope.json
+              found=1
+              break
+            fi
+            sleep 4
+          done
+          [[ "$found" == 1 ]] || { echo 'Encrypted fleet envelope not received'; exit 2; }
+          jq -e '.mode == "validate" and (.bundle_cms_b64|type=="string") and (.access_cms_b64|type=="string")' /tmp/envelope.json >/dev/null
+          jq -r .bundle_cms_b64 /tmp/envelope.json | base64 -d > /tmp/bundle.cms
+          jq -r .access_cms_b64 /tmp/envelope.json | base64 -d > /tmp/access.cms
+          openssl cms -decrypt -inform DER -recip /tmp/fleet-cert.pem -inkey /tmp/fleet-private.pem -in /tmp/bundle.cms -out /tmp/fleet.json
+          openssl cms -decrypt -inform DER -recip /tmp/fleet-cert.pem -inkey /tmp/fleet-private.pem -in /tmp/access.cms -out /tmp/access.token
+          [[ "$(cat /tmp/access.token)" == imanv_tok_v1:* ]] || { echo 'Decrypted access token format invalid'; exit 3; }
+          jq -e 'type=="object" and (.configs|type=="array") and (.configs|length==39)' /tmp/fleet.json >/dev/null
+          echo 'Envelope decrypted in runner memory/tmp; fleet count=39.'
+
+      - name: Validate all 39 configs against live IMAN
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACCESS_TOKEN="$(cat /tmp/access.token)"
+          mkdir -p /tmp/fleet-report
+          python3 - <<'PY'
+          import json, pathlib, subprocess, os
+          bundle=json.loads(pathlib.Path('/tmp/fleet.json').read_text())
+          token=pathlib.Path('/tmp/access.token').read_text().strip()
+          results=[]
+          for idx,cfg in enumerate(bundle['configs'],1):
+              aid=str(cfg.get('agent_id',''))
+              payload={k:cfg[k] for k in ('agent_id','nodes','edges','entry')}
+              payload['variables']=cfg.get('variables') or {}
+              proc=subprocess.run([
+                  'curl','-sS','--connect-timeout','15','--max-time','120','-o','/tmp/validate-body.json','-w','%{http_code}',
+                  '-X','POST','https://ingoman.ru/api/v1/agents/validate',
+                  '-H',f'Authorization: Bearer {token}','-H','Content-Type: application/json',
+                  '--data-binary','@-'
+              ],input=json.dumps(payload,ensure_ascii=False).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+              http=proc.stdout.decode().strip()
+              try: body=json.loads(pathlib.Path('/tmp/validate-body.json').read_text())
+              except Exception: body={'parse_error':True}
+              # Store diagnostics only; never echo arbitrary config/prompt or credentials.
+              result={
+                  'agent_id':aid,
+                  'http':http,
+                  'valid': body.get('valid') if isinstance(body,dict) else None,
+                  'diagnostics': body.get('diagnostics') if isinstance(body,dict) else None,
+              }
+              result['pass']=http.startswith('2') and result['valid'] is not False
+              results.append(result)
+              print(f"[{idx:02d}/39] {aid}: HTTP {http} valid={result['valid']} pass={result['pass']}")
+          report={
+              'run_id':os.environ['GITHUB_RUN_ID'],
+              'mode':'validate',
+              'count':len(results),
+              'passed':sum(r['pass'] for r in results),
+              'failed':sum(not r['pass'] for r in results),
+              'results':results,
+              'secrets':'not persisted; CMS decrypted only in runner /tmp',
+          }
+          pathlib.Path('/tmp/fleet-report/report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          if report['failed']:
+              raise SystemExit(10)
+          PY
+
+      - name: Publish sanitized report
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/fleet-report/report.json ]; then
+            report_b64="$(base64 -w0 /tmp/fleet-report/report.json)"
+            payload="$(jq -nc --arg message 'publish sanitized fleet validation report [skip ci]' --arg content "$report_b64" --arg branch "$BRANCH" '{message:$message,content:$content,branch:$branch}')"
+            gh api --method PUT "repos/${GITHUB_REPOSITORY}/contents/.gpt-fleet/report-${GITHUB_RUN_ID}.json" --input - <<<"$payload" >/dev/null || true
+          fi
+          rm -f /tmp/access.token /tmp/access.cms /tmp/bundle.cms /tmp/fleet.json /tmp/fleet-private.pem /tmp/fleet-cert.pem /tmp/envelope.json /tmp/envelope-meta.json /tmp/validate-body.json
+          echo 'Runner plaintext destroyed.'
