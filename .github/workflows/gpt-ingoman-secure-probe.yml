@@ -12,246 +12,71 @@ permissions:
 jobs:
   secure-probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           ref: gpt-ingoman-network-probe
           fetch-depth: 0
 
-      - name: Generate and publish ephemeral certificate
+      - name: Generate unique ephemeral certificate
         shell: bash
         run: |
           set -euo pipefail
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir -p /tmp/gpt-iman-secure .gpt
           openssl req -x509 -newkey rsa:3072 -nodes \
             -subj '/CN=gpt-ingoman-ephemeral' \
             -keyout /tmp/gpt-iman-secure/key.pem \
-            -out /tmp/gpt-iman-secure/cert.pem \
-            -days 1 >/dev/null 2>&1
+            -out /tmp/gpt-iman-secure/cert.pem -days 1 >/dev/null 2>&1
           chmod 600 /tmp/gpt-iman-secure/key.pem
-          cp /tmp/gpt-iman-secure/cert.pem ".gpt/ephemeral-${GITHUB_RUN_ID}.pem"
+          cp /tmp/gpt-iman-secure/cert.pem ".gpt/ephemeral-${key}.pem"
           git config user.name 'gpt-ingoman-secure-runner'
           git config user.email 'gpt-ingoman-secure-runner@users.noreply.github.com'
-          git add -- ".gpt/ephemeral-${GITHUB_RUN_ID}.pem"
-          git commit -m "chore: publish ephemeral cert for run ${GITHUB_RUN_ID} [skip ci]"
+          git add -- ".gpt/ephemeral-${key}.pem"
+          git commit -m "chore: publish ephemeral cert ${key} [skip ci]"
           git push origin HEAD:gpt-ingoman-network-probe
-          echo "Published .gpt/ephemeral-${GITHUB_RUN_ID}.pem"
-          echo 'Private key remains only on this runner.'
+          echo "certificate_key=${key}"
 
-      - name: Wait for encrypted Bearer envelope and execute pattern matrix
+      - name: Decrypt Bearer and verify IMAN access
         shell: bash
         run: |
           set -euo pipefail
           ROOT=/tmp/gpt-iman-secure
-          EV="$ROOT/evidence"
-          mkdir -p "$EV/profiles" "$EV/runs"
-          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/envelope-${GITHUB_RUN_ID}.cms.b64"
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/envelope-${key}.cms.b64"
           found=0
-          for i in $(seq 1 150); do
+          for i in $(seq 1 180); do
             nonce=$(date +%s%N)
             code=$(curl -sS -L --max-time 10 -o "$ROOT/envelope.b64" -w '%{http_code}' "${url}?n=${nonce}" || true)
             if [ "$code" = '200' ] && [ -s "$ROOT/envelope.b64" ]; then found=1; break; fi
             sleep 2
           done
-          [ "$found" = '1' ] || { echo 'Encrypted envelope not received.'; exit 2; }
+          [ "$found" = '1' ] || { echo 'encrypted_envelope=NOT_RECEIVED'; exit 2; }
           tr -d '\r\n ' < "$ROOT/envelope.b64" | base64 -d > "$ROOT/envelope.cms"
           ACCESS_TOKEN=$(openssl cms -decrypt -binary -inform DER -in "$ROOT/envelope.cms" -recip "$ROOT/cert.pem" -inkey "$ROOT/key.pem")
           rm -f "$ROOT/envelope.b64" "$ROOT/envelope.cms"
           [ -n "$ACCESS_TOKEN" ] || exit 3
-          echo "Bearer decrypted in memory (length=${#ACCESS_TOKEN}); value will not be printed."
           auth=(-H "Authorization: Bearer ${ACCESS_TOKEN}")
-          json=(-H 'Content-Type: application/json')
-
-          ids=(doc_probe_graph doc_probe_rag doc_probe_echo doc_probe_nested doc_probe_hitl doc_probe_react)
-          for id in "${ids[@]}"; do
-            curl -fsS --max-time 30 "${auth[@]}" "https://ingoman.ru/api/v1/agents/${id}" -o "$ROOT/${id}.json"
-          done
-
-          python3 - <<'PY'
-          import json,pathlib,re
-          root=pathlib.Path('/tmp/gpt-iman-secure')
-          out=root/'evidence'/'profiles'
-          principal=re.compile(r'@|user_id|first_name|last_name|created_by',re.I)
-          sensitive=re.compile(r'(token|password|secret|api[_-]?key|authorization|credential)',re.I)
-          def clean(x):
-              if isinstance(x,dict):
-                  y={}
-                  sec=bool(x.get('secret'))
-                  for k,v in x.items():
-                      if k=='created_by': continue
-                      if k=='permissions' and isinstance(v,dict):
-                          y[k]={pk:('[PRINCIPAL]' if pv else []) for pk,pv in v.items()}
-                      elif sensitive.search(k):
-                          if k=='secret' and isinstance(v,bool): y[k]=v
-                          elif k=='token_limits': y[k]=v
-                          else: y[k]='[REDACTED]'
-                      elif k=='value' and sec: y[k]='[REDACTED]'
-                      else: y[k]=clean(v)
-                  return y
-              if isinstance(x,list): return [clean(v) for v in x]
-              if isinstance(x,str) and '@' in x and '.' in x: return '[PRINCIPAL]'
-              return x
-          for id in ('doc_probe_graph','doc_probe_rag','doc_probe_echo','doc_probe_nested','doc_probe_hitl','doc_probe_react'):
-              d=json.load(open(root/f'{id}.json'))
-              (out/f'{id}.json').write_text(json.dumps(clean(d),ensure_ascii=False,indent=2))
-          PY
-
-          run_send() {
-            local agent="$1" reqid="$2" msgid="$3" text="$4" meta="$5" outfile="$6"
-            python3 - "$reqid" "$msgid" "$text" "$meta" > "$ROOT/request.json" <<'PY'
-          import json,sys
-          reqid,msgid,text,meta=sys.argv[1:]
-          p={"jsonrpc":"2.0","id":reqid,"method":"message/send","params":{"message":{"messageId":msgid,"role":"user","parts":[{"kind":"text","text":text}]}}}
-          if meta: p['params']['metadata']=json.loads(meta)
-          print(json.dumps(p,ensure_ascii=False))
-          PY
-            curl -fsS --max-time 120 "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/request.json" "https://ingoman.ru/agents/${agent}" -o "$outfile"
-          }
-
-          echo '=== ECHO/SKILL ==='
-          run_send doc_probe_echo echo-1 echo-msg-1 'matrix echo' '{"skill":"shout"}' "$EV/runs/echo.json"
+          v=$(curl -sS --max-time 30 -o "$ROOT/validate.json" -w '%{http_code}' "${auth[@]}" 'https://ingoman.ru/auth/user/validate' || true)
+          l=$(curl -sS --max-time 30 -o "$ROOT/list.json" -w '%{http_code}' "${auth[@]}" 'https://ingoman.ru/api/v1/agents/list?my_agents=true' || true)
+          echo "validate_user_http=${v}"
+          echo "list_my_agents_http=${l}"
           python3 - <<'PY'
           import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/echo.json'))
-          print('echo state=',d.get('result',{}).get('status',{}).get('state'),'text=',d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text'))
+          p='/tmp/gpt-iman-secure/list.json'
+          try:
+              d=json.load(open(p))
+              if isinstance(d,list): n=len(d)
+              elif isinstance(d,dict):
+                  x=d.get('agents') or d.get('items') or d.get('data') or []
+                  n=len(x) if isinstance(x,list) else None
+              else: n=None
+              print('agent_count=' + (str(n) if n is not None else 'unknown'))
+          except Exception:
+              print('agent_count=unparsed')
           PY
-
-          echo '=== GRAPH CONDITIONAL: GREET ==='
-          run_send doc_probe_graph graph-greet-1 graph-greet-msg-1 'hello matrix' '{}' "$EV/runs/graph-greet.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/graph-greet.json'))
-          print('graph greet state=',d.get('result',{}).get('status',{}).get('state'),'text=',d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text'))
-          PY
-
-          echo '=== GRAPH CONDITIONAL: EXTERNAL API ==='
-          run_send doc_probe_graph graph-api-1 graph-api-msg-1 'check health' '{}' "$EV/runs/graph-health.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/graph-health.json'))
-          msg=d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-          print('graph health state=',d.get('result',{}).get('status',{}).get('state'),'response_prefix=',msg[:240])
-          PY
-
-          echo '=== NESTED AGENT ==='
-          run_send doc_probe_nested nested-1 nested-msg-1 'nested matrix payload' '{}' "$EV/runs/nested.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/nested.json'))
-          print('nested state=',d.get('result',{}).get('status',{}).get('state'),'text=',d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text'))
-          PY
-
-          echo '=== REACT + TOOL ==='
-          run_send doc_probe_react react-1 react-msg-1 'Сколько будет 17 умножить на 23? Используй калькулятор.' '{}' "$EV/runs/react.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/react.json'))
-          msg=d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-          print('react state=',d.get('result',{}).get('status',{}).get('state'),'text=',msg[:500])
-          PY
-
-          echo '=== RAG ==='
-          set +e
-          run_send doc_probe_rag rag-1 rag-msg-1 'Что находится в тестовой базе знаний? Ответь кратко.' '{}' "$EV/runs/rag.json"
-          rag_rc=$?
-          set -e
-          python3 - "$rag_rc" <<'PY'
-          import json,sys,hashlib,pathlib
-          p=pathlib.Path('/tmp/gpt-iman-secure/evidence/runs/rag.json')
-          if not p.exists(): print('rag transport failed rc=',sys.argv[1]); raise SystemExit
-          d=json.loads(p.read_text())
-          msg=d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-          # Do not print possible KB contents on the public runner.
-          print('rag transport_rc=',sys.argv[1],'state=',d.get('result',{}).get('status',{}).get('state'),'text_len=',len(msg),'text_sha256=',hashlib.sha256(msg.encode()).hexdigest())
-          PY
-
-          echo '=== HITL INTERRUPT ==='
-          run_send doc_probe_hitl hitl-1 hitl-msg-1 'Оформи заказ, город пока не указываю.' '{}' "$EV/runs/hitl-start.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/evidence/runs/hitl-start.json'))
-          r=d.get('result',{})
-          print('hitl start state=',r.get('status',{}).get('state'),'task=',r.get('id'),'context=',r.get('contextId'))
-          msg=r.get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-          print('hitl prompt=',msg[:500])
-          json.dump({'taskId':r.get('id'),'contextId':r.get('contextId')},open('/tmp/gpt-iman-secure/hitl-ids.json','w'))
-          PY
-
-          python3 - <<'PY' > "$ROOT/hitl-resume-request.json"
-          import json,uuid
-          ids=json.load(open('/tmp/gpt-iman-secure/hitl-ids.json'))
-          print(json.dumps({"jsonrpc":"2.0","id":"hitl-2","method":"message/send","params":{"message":{"messageId":"hitl-msg-2","role":"user","taskId":ids['taskId'],"contextId":ids['contextId'],"parts":[{"kind":"text","text":"Москва"}]}}},ensure_ascii=False))
-          PY
-          set +e
-          curl -sS --max-time 120 "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/hitl-resume-request.json" 'https://ingoman.ru/agents/doc_probe_hitl' -o "$EV/runs/hitl-resume.json"
-          hitl_rc=$?
-          set -e
-          python3 - "$hitl_rc" <<'PY'
-          import json,sys,pathlib
-          p=pathlib.Path('/tmp/gpt-iman-secure/evidence/runs/hitl-resume.json')
-          if not p.exists(): print('hitl resume transport failed rc=',sys.argv[1]); raise SystemExit
-          d=json.loads(p.read_text()); r=d.get('result',{})
-          msg=r.get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-          print('hitl resume transport_rc=',sys.argv[1],'state=',r.get('status',{}).get('state'),'text=',msg[:500],'error=',d.get('error'))
-          PY
-
-          echo '=== A2A CARD + SCHEMA ==='
-          curl -fsS --max-time 30 "${auth[@]}" 'https://ingoman.ru/agents/doc_probe_echo/.well-known/agent-card.json' -o "$EV/agent-card.json"
-          curl -fsS --max-time 30 "${auth[@]}" 'https://ingoman.ru/agents/doc_probe_echo/schema' -o "$EV/agent-schema.json"
-
-          echo '=== CLEANUP: INACTIVATE GPT PROBE LEFT BY DELETE-DISABLED POLICY ==='
-          target='gpt_probe_echo_32501568494'
-          printf '%s' '{"status":"inactive"}' > "$ROOT/inactive.json"
-          code=$(curl -sS --max-time 30 -o "$EV/inactivate-response.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X PATCH --data-binary @"$ROOT/inactive.json" "https://ingoman.ru/api/v1/agents/${target}/status" || true)
-          echo "PATCH inactive ${target}: HTTP ${code}"
-          cat "$EV/inactivate-response.json"; echo
-          [ "$code" = '200' ] || exit 20
-          curl -fsS --max-time 30 "${auth[@]}" "https://ingoman.ru/api/v1/agents/${target}" -o "$ROOT/cleanup-readback.json"
-          python3 - <<'PY'
-          import json
-          d=json.load(open('/tmp/gpt-iman-secure/cleanup-readback.json'))
-          print('cleanup verified status=',d.get('status'),'version=',d.get('version'))
-          assert d.get('status')=='inactive'
-          PY
-
-          python3 - <<'PY'
-          import json,pathlib,hashlib,datetime
-          root=pathlib.Path('/tmp/gpt-iman-secure/evidence')
-          def status(path):
-              try:
-                  d=json.loads((root/path).read_text()); r=d.get('result',{})
-                  return {'state':r.get('status',{}).get('state'),'has_error':bool(d.get('error'))}
-              except Exception as e: return {'parse_error':str(e)}
-          summary={
-            'generated_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            'tests':{
-              'echo_skill':status('runs/echo.json'),
-              'graph_greet':status('runs/graph-greet.json'),
-              'graph_external_api':status('runs/graph-health.json'),
-              'nested_agent':status('runs/nested.json'),
-              'react_tool':status('runs/react.json'),
-              'rag':status('runs/rag.json'),
-              'hitl_start':status('runs/hitl-start.json'),
-              'hitl_resume':status('runs/hitl-resume.json'),
-            },
-            'cleanup':{'agent_id':'gpt_probe_echo_32501568494','status':'inactive'},
-            'security':{'plaintext_token_persisted':False,'ephemeral_envelope':True}
-          }
-          (root/'summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
-          # RAG response may contain KB text; replace it in artifact with metadata only.
-          rag=root/'runs'/'rag.json'
-          if rag.exists():
-              d=json.loads(rag.read_text()); msg=d.get('result',{}).get('status',{}).get('message',{}).get('parts',[{}])[0].get('text','')
-              rag.write_text(json.dumps({'state':d.get('result',{}).get('status',{}).get('state'),'text_len':len(msg),'text_sha256':hashlib.sha256(msg.encode()).hexdigest()},indent=2))
-          PY
-
           unset ACCESS_TOKEN
-          rm -f "$ROOT"/doc_probe_*.json "$ROOT"/*request.json "$ROOT"/hitl-ids.json "$ROOT"/cleanup-readback.json
-
-      - name: Upload sanitized live evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: ingoman-live-pattern-matrix
-          path: /tmp/gpt-iman-secure/evidence/
-          retention-days: 1
+          rm -f "$ROOT/validate.json" "$ROOT/list.json"
+          [ "$v" = '200' ] && [ "$l" = '200' ]
+          echo 'credential_result=ACCESS_CONFIRMED'
