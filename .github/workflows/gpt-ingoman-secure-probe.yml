@@ -7,36 +7,45 @@ on:
       - .github/workflows/gpt-ingoman-secure-probe.yml
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   secure-probe:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Generate ephemeral encryption certificate
+      - uses: actions/checkout@v4
+        with:
+          ref: gpt-ingoman-network-probe
+          fetch-depth: 0
+
+      - name: Generate and publish ephemeral certificate
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/gpt-iman-secure
+          mkdir -p /tmp/gpt-iman-secure .gpt
           openssl req -x509 -newkey rsa:3072 -nodes \
             -subj '/CN=gpt-ingoman-ephemeral' \
             -keyout /tmp/gpt-iman-secure/key.pem \
             -out /tmp/gpt-iman-secure/cert.pem \
             -days 1 >/dev/null 2>&1
           chmod 600 /tmp/gpt-iman-secure/key.pem
-          echo '=== GPT_INGOMAN_EPHEMERAL_CERT_BEGIN ==='
-          cat /tmp/gpt-iman-secure/cert.pem
-          echo '=== GPT_INGOMAN_EPHEMERAL_CERT_END ==='
+          cp /tmp/gpt-iman-secure/cert.pem ".gpt/ephemeral-${GITHUB_RUN_ID}.pem"
+          git config user.name 'gpt-ingoman-secure-runner'
+          git config user.email 'gpt-ingoman-secure-runner@users.noreply.github.com'
+          git add -- ".gpt/ephemeral-${GITHUB_RUN_ID}.pem"
+          git commit -m "chore: publish ephemeral cert for run ${GITHUB_RUN_ID} [skip ci]"
+          git push origin HEAD:gpt-ingoman-network-probe
+          echo "Published .gpt/ephemeral-${GITHUB_RUN_ID}.pem"
           echo 'Private key remains only on this runner.'
 
-      - name: Wait for encrypted Bearer envelope
+      - name: Wait for encrypted Bearer envelope and call ingoman
         shell: bash
         run: |
           set -euo pipefail
-          url='https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/ingoman-access.cms.b64'
+          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/envelope-${GITHUB_RUN_ID}.cms.b64"
           found=0
-          for i in $(seq 1 90); do
+          for i in $(seq 1 120); do
             nonce=$(date +%s%N)
             code=$(curl -sS -L --max-time 10 -o /tmp/gpt-iman-secure/envelope.b64 -w '%{http_code}' "${url}?n=${nonce}" || true)
             if [ "$code" = '200' ] && [ -s /tmp/gpt-iman-secure/envelope.b64 ]; then
@@ -68,20 +77,17 @@ jobs:
             -o /tmp/gpt-iman-secure/list.json
           python3 - <<'PY'
           import json
-          p='/tmp/gpt-iman-secure/list.json'
-          data=json.load(open(p))
+          data=json.load(open('/tmp/gpt-iman-secure/list.json'))
           print(json.dumps(data,ensure_ascii=False,indent=2)[:120000])
           PY
 
-          echo '=== AUTHENTICATED ROOT/PROFILE CANDIDATES ==='
-          for path in /auth/me /api/v1/auth/me /api/v1/users/me; do
-            code=$(curl -sS --max-time 20 -o /tmp/gpt-iman-secure/candidate.json -w '%{http_code}' \
-              -H "Authorization: Bearer ${ACCESS_TOKEN}" "https://ingoman.ru${path}" || true)
-            echo "${path} -> HTTP ${code}"
-            if [ "$code" = '200' ]; then
-              head -c 20000 /tmp/gpt-iman-secure/candidate.json
-              echo
-            fi
-          done
+          echo '=== AUTHENTICATED /auth/me ==='
+          code=$(curl -sS --max-time 20 -o /tmp/gpt-iman-secure/me.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" 'https://ingoman.ru/auth/me' || true)
+          echo "HTTP ${code}"
+          if [ "$code" = '200' ]; then
+            head -c 30000 /tmp/gpt-iman-secure/me.json
+            echo
+          fi
           unset ACCESS_TOKEN
           rm -rf /tmp/gpt-iman-secure
