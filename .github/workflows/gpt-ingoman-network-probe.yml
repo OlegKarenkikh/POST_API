@@ -1,0 +1,53 @@
+name: GPT ingoman network probe
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/gpt-ingoman-network-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: DNS and TLS
+        shell: bash
+        run: |
+          set -u
+          echo '=== DNS ==='
+          getent ahosts ingoman.ru || true
+          echo '=== HTTPS HEAD ==='
+          curl -sSIL --max-time 20 https://ingoman.ru/ | head -60 || true
+
+      - name: Public API discovery
+        shell: bash
+        run: |
+          set -u
+          paths=(
+            '/'
+            '/api/v1/agents/list?my_agents=true'
+            '/auth/refresh'
+            '/openapi.json'
+            '/docs'
+            '/redoc'
+            '/swagger.json'
+            '/api/openapi.json'
+            '/api/docs'
+            '/api/v1/openapi.json'
+            '/api/v1/docs'
+            '/api/v1/swagger.json'
+          )
+          for p in "${paths[@]}"; do
+            echo
+            echo "===== ${p} ====="
+            tmp=$(mktemp)
+            code=$(curl -sS --max-time 25 -o "$tmp" -w '%{http_code}' "https://ingoman.ru${p}" || true)
+            echo "HTTP ${code}"
+            head -c 16000 "$tmp" || true
+            echo
+            rm -f "$tmp"
+          done
