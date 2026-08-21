@@ -1,0 +1,149 @@
+name: GPT encrypted IMAN fleet validator
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/gpt-fleet-validate.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  validate-fleet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BRANCH: gpt-fleet-live-pr
+      IMAN_URL: https://ingoman.ru
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gpt-fleet-live-pr
+          fetch-depth: 0
+
+      - name: Create unique one-run encryption identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p /tmp/gpt-fleet .gpt-fleet
+          openssl req -x509 -newkey rsa:4096 -sha256 -nodes \
+            -keyout /tmp/gpt-fleet/private.pem -out /tmp/gpt-fleet/cert.pem \
+            -days 1 -subj "/CN=gpt-fleet-${key}" >/dev/null 2>&1
+          chmod 600 /tmp/gpt-fleet/private.pem
+          cp /tmp/gpt-fleet/cert.pem ".gpt-fleet/cert-${key}.pem"
+          git config user.name 'gpt-fleet-secure-runner'
+          git config user.email 'gpt-fleet-secure-runner@users.noreply.github.com'
+          git add -- ".gpt-fleet/cert-${key}.pem"
+          git commit -m "chore: publish fleet cert ${key} [skip ci]"
+          git push origin HEAD:${BRANCH}
+          echo "certificate_key=${key}"
+
+      - name: Receive compiler manifest and Bearer
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/gpt-fleet
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/${BRANCH}/.gpt-fleet/envelope-${key}.json"
+          found=0
+          for _ in $(seq 1 180); do
+            code=$(curl -sS -L --max-time 10 -o "$ROOT/envelope.json" -w '%{http_code}' "${url}?n=$(date +%s%N)" || true)
+            if [ "$code" = '200' ] && jq -e '.mode=="compiler_validate"' "$ROOT/envelope.json" >/dev/null 2>&1; then found=1; break; fi
+            sleep 2
+          done
+          [ "$found" = 1 ] || { echo 'encrypted_envelope=NOT_RECEIVED'; exit 2; }
+          jq -r .compiler_cms_b64 "$ROOT/envelope.json" | base64 -d > "$ROOT/compiler.cms"
+          jq -r .access_cms_b64 "$ROOT/envelope.json" | base64 -d > "$ROOT/access.cms"
+          openssl cms -decrypt -binary -inform DER -in "$ROOT/compiler.cms" -recip "$ROOT/cert.pem" -inkey "$ROOT/private.pem" -out "$ROOT/compiler-manifest.json"
+          openssl cms -decrypt -binary -inform DER -in "$ROOT/access.cms" -recip "$ROOT/cert.pem" -inkey "$ROOT/private.pem" -out "$ROOT/access.token"
+          jq -e '.files|type=="object" and length>=12' "$ROOT/compiler-manifest.json" >/dev/null
+          [[ "$(cat "$ROOT/access.token")" == imanv_tok_v1:* ]] || exit 3
+          echo 'encrypted_inputs=DECRYPTED_IN_TMP_ONLY'
+
+      - name: Download private compiler files and materialize 39 configs
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/gpt-fleet
+          MOD="$ROOT/compiler"
+          mkdir -p "$MOD"
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root=pathlib.Path('/tmp/gpt-fleet')
+          manifest=json.loads((root/'compiler-manifest.json').read_text())
+          out=root/'compiler'; out.mkdir(exist_ok=True)
+          for name,url in manifest['files'].items():
+              if '/' in name or not name.endswith('.py'):
+                  raise SystemExit(f'unsafe filename: {name}')
+              p=subprocess.run(['curl','-fsSL','--max-time','60',url,'-o',str(out/name)])
+              if p.returncode: raise SystemExit(f'download failed: {name}')
+          print('compiler_files_downloaded=',len(manifest['files']))
+          PY
+          PYTHONPATH="$MOD" python3 - <<'PY'
+          import json, pathlib
+          import fleet_registry
+          import materialize_verified
+          class ValidationResolver:
+              def resolve(self, source):
+                  return f"SOURCE-LOCKED PROMPT PLACEHOLDER FOR SERVER VALIDATION: {source.repo}@{source.ref}:{source.path}"
+          fleet_registry.validate_registry()
+          resolver=ValidationResolver()
+          configs=[]
+          for a in fleet_registry.ALL_AGENTS:
+              configs.append(materialize_verified.materialize_verified(a,resolver))
+          assert len(configs)==39, len(configs)
+          pathlib.Path('/tmp/gpt-fleet/fleet.json').write_text(json.dumps({'configs':configs},ensure_ascii=False))
+          print('materialized_count=39')
+          PY
+
+      - name: Validate all 39 configs against live IMAN
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/gpt-fleet
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root=pathlib.Path('/tmp/gpt-fleet')
+          bundle=json.loads((root/'fleet.json').read_text())
+          token=(root/'access.token').read_text().strip()
+          results=[]
+          for idx,cfg in enumerate(bundle['configs'],1):
+              aid=str(cfg.get('agent_id',''))
+              payload={k:cfg[k] for k in ('agent_id','nodes','edges','entry')}
+              payload['variables']=cfg.get('variables') or {}
+              bodyfile=root/'validate-body.json'
+              proc=subprocess.run(['curl','-sS','--connect-timeout','15','--max-time','120','-o',str(bodyfile),'-w','%{http_code}',
+                  '-X','POST','https://ingoman.ru/api/v1/agents/validate','-H',f'Authorization: Bearer {token}',
+                  '-H','Content-Type: application/json','--data-binary','@-'],input=json.dumps(payload,ensure_ascii=False).encode(),stdout=subprocess.PIPE)
+              http=proc.stdout.decode().strip()
+              try: body=json.loads(bodyfile.read_text())
+              except Exception: body={}
+              valid=body.get('valid') if isinstance(body,dict) else None
+              passed=http.startswith('2') and valid is not False
+              diags=body.get('diagnostics') if isinstance(body,dict) else None
+              dcount=len(diags) if isinstance(diags,list) else (1 if diags else 0)
+              results.append({'agent_id':aid,'http':http,'valid':valid,'pass':passed,'diagnostic_count':dcount})
+              print(f'[{idx:02d}/39] {aid}: HTTP {http} valid={valid} pass={passed} diagnostics={dcount}')
+          report={'count':len(results),'passed':sum(x['pass'] for x in results),'failed':sum(not x['pass'] for x in results),'results':results}
+          (root/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print(f"SUMMARY passed={report['passed']} failed={report['failed']}")
+          if report['failed']: raise SystemExit(10)
+          PY
+
+      - name: Publish sanitized validation report and destroy plaintext
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/gpt-fleet
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [ -f "$ROOT/report.json" ]; then
+            cp "$ROOT/report.json" ".gpt-fleet/report-${key}.json"
+            git add -- ".gpt-fleet/report-${key}.json"
+            git commit -m "test: publish sanitized fleet report ${key} [skip ci]" || true
+            git push origin HEAD:${BRANCH} || true
+          fi
+          rm -rf "$ROOT"
+          echo 'runner_plaintext_destroyed=true'
