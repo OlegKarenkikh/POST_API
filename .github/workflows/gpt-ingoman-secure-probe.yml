@@ -12,7 +12,7 @@ permissions:
 jobs:
   secure-probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,55 +39,153 @@ jobs:
           echo "Published .gpt/ephemeral-${GITHUB_RUN_ID}.pem"
           echo 'Private key remains only on this runner.'
 
-      - name: Wait for encrypted Bearer envelope and call ingoman
+      - name: Wait for encrypted Bearer envelope and execute live suite
         shell: bash
         run: |
           set -euo pipefail
+          ROOT=/tmp/gpt-iman-secure
           url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/envelope-${GITHUB_RUN_ID}.cms.b64"
           found=0
-          for i in $(seq 1 120); do
+          for i in $(seq 1 150); do
             nonce=$(date +%s%N)
-            code=$(curl -sS -L --max-time 10 -o /tmp/gpt-iman-secure/envelope.b64 -w '%{http_code}' "${url}?n=${nonce}" || true)
-            if [ "$code" = '200' ] && [ -s /tmp/gpt-iman-secure/envelope.b64 ]; then
-              found=1
-              break
-            fi
+            code=$(curl -sS -L --max-time 10 -o "$ROOT/envelope.b64" -w '%{http_code}' "${url}?n=${nonce}" || true)
+            if [ "$code" = '200' ] && [ -s "$ROOT/envelope.b64" ]; then found=1; break; fi
             sleep 2
           done
-          if [ "$found" != '1' ]; then
-            echo 'Encrypted envelope not received.'
-            exit 2
-          fi
-          tr -d '\r\n ' < /tmp/gpt-iman-secure/envelope.b64 | base64 -d > /tmp/gpt-iman-secure/envelope.cms
+          [ "$found" = '1' ] || { echo 'Encrypted envelope not received.'; exit 2; }
+          tr -d '\r\n ' < "$ROOT/envelope.b64" | base64 -d > "$ROOT/envelope.cms"
           ACCESS_TOKEN=$(openssl cms -decrypt -binary -inform DER \
-            -in /tmp/gpt-iman-secure/envelope.cms \
-            -recip /tmp/gpt-iman-secure/cert.pem \
-            -inkey /tmp/gpt-iman-secure/key.pem)
-          rm -f /tmp/gpt-iman-secure/envelope.b64 /tmp/gpt-iman-secure/envelope.cms
-          if [ -z "$ACCESS_TOKEN" ]; then
-            echo 'Decrypted token is empty.'
-            exit 3
-          fi
+            -in "$ROOT/envelope.cms" -recip "$ROOT/cert.pem" -inkey "$ROOT/key.pem")
+          rm -f "$ROOT/envelope.b64" "$ROOT/envelope.cms"
+          [ -n "$ACCESS_TOKEN" ] || { echo 'Decrypted token is empty.'; exit 3; }
           echo "Bearer decrypted in memory (length=${#ACCESS_TOKEN}); value will not be printed."
 
-          echo '=== AUTHENTICATED LIST ==='
-          curl -fsS --max-time 30 \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            'https://ingoman.ru/api/v1/agents/list?my_agents=true&limit=100' \
-            -o /tmp/gpt-iman-secure/list.json
+          auth=(-H "Authorization: Bearer ${ACCESS_TOKEN}")
+          json=(-H 'Content-Type: application/json')
+          ids=(doc_probe_graph doc_probe_rag doc_probe_echo doc_probe_nested doc_probe_hitl doc_probe_react)
+
+          echo '=== READ-BACK OF EXISTING DOC PROBES ==='
+          mkdir -p "$ROOT/readback"
+          for id in "${ids[@]}"; do
+            code=$(curl -sS --max-time 30 -o "$ROOT/readback/${id}.json" -w '%{http_code}' "${auth[@]}" "https://ingoman.ru/api/v1/agents/${id}" || true)
+            echo "GET ${id}: HTTP ${code}"
+            [ "$code" = '200' ] || exit 10
+          done
+
           python3 - <<'PY'
-          import json
-          data=json.load(open('/tmp/gpt-iman-secure/list.json'))
-          print(json.dumps(data,ensure_ascii=False,indent=2)[:120000])
+          import json, pathlib, re
+          root=pathlib.Path('/tmp/gpt-iman-secure/readback')
+          sensitive=re.compile(r'(token|password|secret|api[_-]?key|authorization|credential)',re.I)
+          def clean(x, parent=''):
+              if isinstance(x,dict):
+                  out={}
+                  for k,v in x.items():
+                      if sensitive.search(k):
+                          if k == 'secret' and isinstance(v,bool): out[k]=v
+                          else: out[k]='[REDACTED]'
+                      elif k == 'value' and isinstance(x.get('secret'),bool) and x.get('secret'):
+                          out[k]='[REDACTED]'
+                      else: out[k]=clean(v,k)
+                  return out
+              if isinstance(x,list): return [clean(v,parent) for v in x]
+              return x
+          for p in sorted(root.glob('*.json')):
+              d=json.loads(p.read_text())
+              print('\n---',p.stem,'---')
+              print(json.dumps(clean(d),ensure_ascii=False,indent=2)[:50000])
           PY
 
-          echo '=== AUTHENTICATED /auth/me ==='
-          code=$(curl -sS --max-time 20 -o /tmp/gpt-iman-secure/me.json -w '%{http_code}' \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" 'https://ingoman.ru/auth/me' || true)
-          echo "HTTP ${code}"
-          if [ "$code" = '200' ]; then
-            head -c 30000 /tmp/gpt-iman-secure/me.json
-            echo
-          fi
+          echo '=== RUN EXISTING doc_probe_echo ==='
+          cat > "$ROOT/send.json" <<'JSON'
+          {"jsonrpc":"2.0","id":"gpt-readback-run-1","method":"message/send","params":{"message":{"messageId":"gpt-msg-readback-1","role":"user","parts":[{"kind":"text","text":"hello from gpt live audit"}]},"metadata":{"skill":"shout"}}}
+          JSON
+          code=$(curl -sS --max-time 60 -o "$ROOT/echo-run.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/send.json" 'https://ingoman.ru/agents/doc_probe_echo' || true)
+          echo "A2A doc_probe_echo: HTTP ${code}"
+          cat "$ROOT/echo-run.json"; echo
+          [ "$code" = '200' ] || exit 11
+
+          echo '=== BUILD CLONED GPT PROBE FROM LIVE READ-BACK ==='
+          export GPT_PROBE_ID="gpt_probe_echo_${GITHUB_RUN_ID}"
+          python3 - <<'PY'
+          import json, os
+          src=json.load(open('/tmp/gpt-iman-secure/readback/doc_probe_echo.json'))
+          allowed={
+            'agent_id','name','description','entry','nodes','edges','variables','tags','skills','evaluation',
+            'channels','resources','timeout','max_iterations','default_max_function_calls','icon','permissions',
+            'token_limits','analytics','mock','embed','chat','playwright','max_retries','hidden','status','safety_profile'
+          }
+          req={k:v for k,v in src.items() if k in allowed}
+          req['agent_id']=os.environ['GPT_PROBE_ID']
+          req['name']='GPT PROBE: cloned echo round-trip'
+          req['description']='Disposable GPT live E2E probe cloned from doc_probe_echo read-back'
+          req['tags']=sorted(set((req.get('tags') or [])+['gpt-probe','live-e2e']))
+          req['hidden']=True
+          req['status']='test'
+          json.dump(req,open('/tmp/gpt-iman-secure/create.json','w'),ensure_ascii=False)
+          validate={k:req[k] for k in ('agent_id','nodes','edges','entry')}
+          validate['variables']=req.get('variables') or {}
+          json.dump(validate,open('/tmp/gpt-iman-secure/validate.json','w'),ensure_ascii=False)
+          print('probe_id=',req['agent_id'])
+          print('entry=',req['entry'],'nodes=',list(req['nodes']),'edges=',len(req['edges']))
+          PY
+
+          echo '=== VALIDATE GPT PROBE ==='
+          code=$(curl -sS --max-time 60 -o "$ROOT/validate-response.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/validate.json" 'https://ingoman.ru/api/v1/agents/validate' || true)
+          echo "validate: HTTP ${code}"
+          cat "$ROOT/validate-response.json"; echo
+          [ "$code" = '200' ] || exit 12
+
+          echo '=== CREATE GPT PROBE ==='
+          code=$(curl -sS --max-time 60 -o "$ROOT/create-response.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/create.json" 'https://ingoman.ru/api/v1/agents' || true)
+          echo "create: HTTP ${code}"
+          python3 - <<'PY'
+          import json
+          p='/tmp/gpt-iman-secure/create-response.json'
+          try:
+              d=json.load(open(p)); print(json.dumps({k:d.get(k) for k in ('agent_id','version','name','status','hidden','tags')},ensure_ascii=False,indent=2))
+          except Exception:
+              print(open(p).read()[:20000])
+          PY
+          [ "$code" = '200' ] || exit 13
+
+          echo '=== READ-BACK GPT PROBE ==='
+          code=$(curl -sS --max-time 30 -o "$ROOT/gpt-readback.json" -w '%{http_code}' "${auth[@]}" "https://ingoman.ru/api/v1/agents/${GPT_PROBE_ID}" || true)
+          echo "read-back: HTTP ${code}"
+          [ "$code" = '200' ] || exit 14
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/gpt-iman-secure/gpt-readback.json'))
+          print(json.dumps({k:d.get(k) for k in ('agent_id','version','name','description','entry','status','hidden','tags','skills')},ensure_ascii=False,indent=2))
+          PY
+
+          echo '=== RUN GPT PROBE ==='
+          cat > "$ROOT/gpt-send.json" <<JSON
+          {"jsonrpc":"2.0","id":"gpt-own-run-1","method":"message/send","params":{"message":{"messageId":"gpt-own-msg-1","role":"user","parts":[{"kind":"text","text":"portable agent migration works"}]},"metadata":{"skill":"shout"}}}
+          JSON
+          code=$(curl -sS --max-time 60 -o "$ROOT/gpt-run.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/gpt-send.json" "https://ingoman.ru/agents/${GPT_PROBE_ID}" || true)
+          echo "own A2A run: HTTP ${code}"
+          cat "$ROOT/gpt-run.json"; echo
+          [ "$code" = '200' ] || exit 15
+
+          echo '=== SAFE NEGATIVE JSON-RPC TEST ==='
+          cat > "$ROOT/bad.json" <<'JSON'
+          {"jsonrpc":"2.0","id":"gpt-negative-1","method":"definitely/not-a-method","params":{}}
+          JSON
+          code=$(curl -sS --max-time 30 -o "$ROOT/bad-response.json" -w '%{http_code}' "${auth[@]}" "${json[@]}" -X POST --data-binary @"$ROOT/bad.json" "https://ingoman.ru/agents/${GPT_PROBE_ID}" || true)
+          echo "negative method: HTTP ${code}"
+          cat "$ROOT/bad-response.json"; echo
+
+          echo '=== DELETE GPT PROBE ==='
+          code=$(curl -sS --max-time 30 -o "$ROOT/delete-response.json" -w '%{http_code}' "${auth[@]}" -X DELETE "https://ingoman.ru/api/v1/agents/${GPT_PROBE_ID}" || true)
+          echo "delete: HTTP ${code}"
+          cat "$ROOT/delete-response.json"; echo
+          [ "$code" = '200' ] || exit 16
+
+          echo '=== VERIFY DELETION ==='
+          code=$(curl -sS --max-time 30 -o "$ROOT/deleted-get.json" -w '%{http_code}' "${auth[@]}" "https://ingoman.ru/api/v1/agents/${GPT_PROBE_ID}" || true)
+          echo "GET deleted probe: HTTP ${code}"
+          cat "$ROOT/deleted-get.json"; echo
+          [ "$code" = '404' ] || exit 17
+
           unset ACCESS_TOKEN
-          rm -rf /tmp/gpt-iman-secure
+          rm -rf "$ROOT"
