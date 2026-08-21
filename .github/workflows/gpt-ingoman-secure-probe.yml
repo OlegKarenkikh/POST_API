@@ -1,0 +1,87 @@
+name: GPT ingoman secure probe
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/gpt-ingoman-secure-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  secure-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate ephemeral encryption certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/gpt-iman-secure
+          openssl req -x509 -newkey rsa:3072 -nodes \
+            -subj '/CN=gpt-ingoman-ephemeral' \
+            -keyout /tmp/gpt-iman-secure/key.pem \
+            -out /tmp/gpt-iman-secure/cert.pem \
+            -days 1 >/dev/null 2>&1
+          chmod 600 /tmp/gpt-iman-secure/key.pem
+          echo '=== GPT_INGOMAN_EPHEMERAL_CERT_BEGIN ==='
+          cat /tmp/gpt-iman-secure/cert.pem
+          echo '=== GPT_INGOMAN_EPHEMERAL_CERT_END ==='
+          echo 'Private key remains only on this runner.'
+
+      - name: Wait for encrypted Bearer envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/ingoman-access.cms.b64'
+          found=0
+          for i in $(seq 1 90); do
+            nonce=$(date +%s%N)
+            code=$(curl -sS -L --max-time 10 -o /tmp/gpt-iman-secure/envelope.b64 -w '%{http_code}' "${url}?n=${nonce}" || true)
+            if [ "$code" = '200' ] && [ -s /tmp/gpt-iman-secure/envelope.b64 ]; then
+              found=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$found" != '1' ]; then
+            echo 'Encrypted envelope not received.'
+            exit 2
+          fi
+          tr -d '\r\n ' < /tmp/gpt-iman-secure/envelope.b64 | base64 -d > /tmp/gpt-iman-secure/envelope.cms
+          ACCESS_TOKEN=$(openssl cms -decrypt -binary -inform DER \
+            -in /tmp/gpt-iman-secure/envelope.cms \
+            -recip /tmp/gpt-iman-secure/cert.pem \
+            -inkey /tmp/gpt-iman-secure/key.pem)
+          rm -f /tmp/gpt-iman-secure/envelope.b64 /tmp/gpt-iman-secure/envelope.cms
+          if [ -z "$ACCESS_TOKEN" ]; then
+            echo 'Decrypted token is empty.'
+            exit 3
+          fi
+          echo "Bearer decrypted in memory (length=${#ACCESS_TOKEN}); value will not be printed."
+
+          echo '=== AUTHENTICATED LIST ==='
+          curl -fsS --max-time 30 \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            'https://ingoman.ru/api/v1/agents/list?my_agents=true&limit=100' \
+            -o /tmp/gpt-iman-secure/list.json
+          python3 - <<'PY'
+          import json
+          p='/tmp/gpt-iman-secure/list.json'
+          data=json.load(open(p))
+          print(json.dumps(data,ensure_ascii=False,indent=2)[:120000])
+          PY
+
+          echo '=== AUTHENTICATED ROOT/PROFILE CANDIDATES ==='
+          for path in /auth/me /api/v1/auth/me /api/v1/users/me; do
+            code=$(curl -sS --max-time 20 -o /tmp/gpt-iman-secure/candidate.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${ACCESS_TOKEN}" "https://ingoman.ru${path}" || true)
+            echo "${path} -> HTTP ${code}"
+            if [ "$code" = '200' ]; then
+              head -c 20000 /tmp/gpt-iman-secure/candidate.json
+              echo
+            fi
+          done
+          unset ACCESS_TOKEN
+          rm -rf /tmp/gpt-iman-secure
