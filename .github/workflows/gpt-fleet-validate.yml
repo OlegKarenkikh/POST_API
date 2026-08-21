@@ -6,6 +6,11 @@ on:
       - gpt-fleet-live
     paths:
       - '.github/workflows/gpt-fleet-validate.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/gpt-fleet-validate.yml'
 
 permissions:
   contents: write
@@ -88,7 +93,6 @@ jobs:
               http=proc.stdout.decode().strip()
               try: body=json.loads(pathlib.Path('/tmp/validate-body.json').read_text())
               except Exception: body={'parse_error':True}
-              # Store diagnostics only; never echo arbitrary config/prompt or credentials.
               result={
                   'agent_id':aid,
                   'http':http,
