@@ -1,0 +1,146 @@
+name: GPT ingoman secure probe
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/gpt-ingoman-secure-probe.yml
+      - .gpt/exact-trigger-*
+
+permissions:
+  contents: write
+
+jobs:
+  secure-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gpt-ingoman-network-probe
+          fetch-depth: 0
+
+      - name: Generate unique ephemeral certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p /tmp/gpt-fleet-secure .gpt
+          openssl req -x509 -newkey rsa:3072 -nodes \
+            -subj '/CN=gpt-fleet-exact-ephemeral' \
+            -keyout /tmp/gpt-fleet-secure/key.pem \
+            -out /tmp/gpt-fleet-secure/cert.pem -days 1 >/dev/null 2>&1
+          chmod 600 /tmp/gpt-fleet-secure/key.pem
+          cp /tmp/gpt-fleet-secure/cert.pem ".gpt/exact-cert-${key}.pem"
+          git config user.name 'gpt-fleet-secure-runner'
+          git config user.email 'gpt-fleet-secure-runner@users.noreply.github.com'
+          git add -- ".gpt/exact-cert-${key}.pem"
+          git commit -m "chore: publish exact fleet cert ${key} [skip ci]"
+          git push origin HEAD:gpt-ingoman-network-probe
+          echo "certificate_key=${key}"
+
+      - name: Decrypt private manifest and validate exact 39-agent fleet
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=/tmp/gpt-fleet-secure
+          key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          base="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/exact-envelope-${key}"
+          cleanup() { rm -rf "$ROOT/work" "$ROOT/source" "$ROOT/payload.json" "$ROOT/envelope.b64" "$ROOT/envelope.cms"; }
+          trap cleanup EXIT
+          found=0
+          for i in $(seq 1 300); do
+            nonce=$(date +%s%N)
+            code=$(curl -sS -L --max-time 10 -o "$ROOT/parts.txt" -w '%{http_code}' "${base}.parts?n=${nonce}" || true)
+            if [ "$code" = '200' ] && grep -Eq '^[0-9]+$' "$ROOT/parts.txt"; then found=1; break; fi
+            sleep 2
+          done
+          [ "$found" = '1' ] || { echo 'encrypted_manifest_parts=NOT_RECEIVED'; exit 2; }
+          count=$(cat "$ROOT/parts.txt")
+          : > "$ROOT/envelope.b64"
+          for idx in $(seq 0 $((count-1))); do
+            part=$(printf '%03d' "$idx")
+            ok=0
+            for retry in $(seq 1 30); do
+              nonce=$(date +%s%N)
+              code=$(curl -sS -L --max-time 10 -o "$ROOT/part" -w '%{http_code}' "${base}.part${part}?n=${nonce}" || true)
+              if [ "$code" = '200' ] && [ -s "$ROOT/part" ]; then ok=1; break; fi
+              sleep 1
+            done
+            [ "$ok" = '1' ] || { echo "encrypted_part_${part}=NOT_RECEIVED"; exit 3; }
+            tr -d '\r\n ' < "$ROOT/part" >> "$ROOT/envelope.b64"
+          done
+          base64 -d < "$ROOT/envelope.b64" > "$ROOT/envelope.cms"
+          openssl cms -decrypt -binary -inform DER -in "$ROOT/envelope.cms" \
+            -recip "$ROOT/cert.pem" -inkey "$ROOT/key.pem" > "$ROOT/payload.json"
+
+          python3 - <<'PY'
+          import json, pathlib, sys, urllib.request, urllib.error
+          ROOT=pathlib.Path('/tmp/gpt-fleet-secure')
+          payload=json.loads((ROOT/'payload.json').read_text(encoding='utf-8'))
+          token=str(payload.get('access_token') or '')
+          if not token: raise SystemExit('missing access token in decrypted manifest')
+          work=ROOT/'work'; work.mkdir(parents=True,exist_ok=True)
+          def download(url,dest):
+              req=urllib.request.Request(url,headers={'User-Agent':'gpt-fleet-exact-validator/2'})
+              with urllib.request.urlopen(req,timeout=60) as r: data=r.read()
+              dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(data)
+          for item in payload.get('private_files') or []:
+              download(str(item['url']),work/str(item['path']))
+          impl=work/'gpt'/'implementations'; scripts=work/'gpt'/'scripts'
+          sys.path.insert(0,str(impl)); sys.path.insert(0,str(scripts))
+          from fleet_registry import ALL_AGENTS, validate_registry
+          from materialize_verified import materialize_verified
+          from agent_lint import lint_config
+          class SyntheticResolver:
+              def resolve(self,source): return f'SYNTHETIC PLATFORM-SHAPE PROMPT {source.repo}@{source.ref}:{source.path} selector={source.selector}'
+          validate_registry()
+          if len(ALL_AGENTS)!=39: raise SystemExit(f'fleet count mismatch: {len(ALL_AGENTS)}')
+          resolver=SyntheticResolver()
+          report={'compiler':'verified-v2','prompt_mode':'synthetic-platform-shape-only','count':39,'auth':{},'offline':{},'agents':[]}
+          def http_json(method,path,body=None):
+              data=None if body is None else json.dumps(body,ensure_ascii=False).encode('utf-8')
+              req=urllib.request.Request('https://ingoman.ru'+path,data=data,method=method,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','User-Agent':'gpt-fleet-exact-validator/2'})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r: raw=r.read().decode('utf-8','replace'); status=r.status
+              except urllib.error.HTTPError as e: status=e.code; raw=e.read().decode('utf-8','replace')
+              try: parsed=json.loads(raw) if raw else None
+              except Exception: parsed={'unparsed':raw[:500]}
+              return status,parsed
+          av,_=http_json('GET','/auth/user/validate'); al,_=http_json('GET','/api/v1/agents/list?my_agents=true')
+          report['auth']={'validate_user_http':av,'list_http':al}
+          if av!=200 or al!=200: raise SystemExit(f'auth failed: {av}/{al}')
+          configs=[]; offline_fail={}
+          for agent in ALL_AGENTS:
+              try: cfg=materialize_verified(agent,resolver)
+              except Exception as exc:
+                  offline_fail[agent.agent_id]=[f'materialize: {type(exc).__name__}: {exc}']; continue
+              errs=[f for f in lint_config(cfg) if f.severity=='ERROR']
+              if errs: offline_fail[agent.agent_id]=[f'{f.code}@{f.path}: {f.message}' for f in errs]
+              else: configs.append((agent,cfg))
+          report['offline']={'materialized':len(configs),'failed':len(offline_fail),'errors':offline_fail}
+          for agent,cfg in configs:
+              body={k:cfg[k] for k in ('agent_id','nodes','edges','entry')}; body['variables']=cfg.get('variables') or {}
+              status,response=http_json('POST','/api/v1/agents/validate',body)
+              valid=response.get('valid') if isinstance(response,dict) else None
+              raw_errors=(response.get('errors') or response.get('diagnostics') or []) if isinstance(response,dict) else []
+              safe=[]
+              if isinstance(raw_errors,list):
+                  for err in raw_errors[:25]:
+                      if isinstance(err,dict): safe.append({k:str(err.get(k))[:500] for k in ('severity','code','path','message','node_id') if err.get(k) is not None})
+                      else: safe.append({'message':str(err)[:500]})
+              report['agents'].append({'agent_id':agent.agent_id,'family':agent.family,'http':status,'valid':valid,'errors':safe})
+              print(f'VALIDATE {agent.agent_id}: http={status} valid={valid} errors={len(safe)}')
+          (ROOT/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+          ok=sum(1 for x in report['agents'] if x['http']==200 and x['valid'] is not False)
+          print(f"EXACT_SUMMARY offline_ok={len(configs)} offline_fail={len(offline_fail)} live_ok={ok} live_fail={len(report['agents'])-ok}")
+          PY
+
+      - name: Upload sanitized exact-validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpt-exact-fleet-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/gpt-fleet-secure/report.json
+          if-no-files-found: ignore
+          retention-days: 1
