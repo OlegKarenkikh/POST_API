@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/gpt-ingoman-secure-probe.yml
+      - .gpt/exact-trigger-*
 
 permissions:
   contents: write
@@ -12,7 +13,7 @@ permissions:
 jobs:
   secure-probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,59 +25,160 @@ jobs:
         run: |
           set -euo pipefail
           key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          mkdir -p /tmp/gpt-iman-secure .gpt
+          mkdir -p /tmp/gpt-fleet-secure .gpt
           openssl req -x509 -newkey rsa:3072 -nodes \
-            -subj '/CN=gpt-ingoman-ephemeral' \
-            -keyout /tmp/gpt-iman-secure/key.pem \
-            -out /tmp/gpt-iman-secure/cert.pem -days 1 >/dev/null 2>&1
-          chmod 600 /tmp/gpt-iman-secure/key.pem
-          cp /tmp/gpt-iman-secure/cert.pem ".gpt/ephemeral-${key}.pem"
-          git config user.name 'gpt-ingoman-secure-runner'
-          git config user.email 'gpt-ingoman-secure-runner@users.noreply.github.com'
-          git add -- ".gpt/ephemeral-${key}.pem"
-          git commit -m "chore: publish ephemeral cert ${key} [skip ci]"
+            -subj '/CN=gpt-fleet-exact-ephemeral' \
+            -keyout /tmp/gpt-fleet-secure/key.pem \
+            -out /tmp/gpt-fleet-secure/cert.pem -days 1 >/dev/null 2>&1
+          chmod 600 /tmp/gpt-fleet-secure/key.pem
+          cp /tmp/gpt-fleet-secure/cert.pem ".gpt/exact-cert-${key}.pem"
+          git config user.name 'gpt-fleet-secure-runner'
+          git config user.email 'gpt-fleet-secure-runner@users.noreply.github.com'
+          git add -- ".gpt/exact-cert-${key}.pem"
+          git commit -m "chore: publish exact fleet cert ${key} [skip ci]"
           git push origin HEAD:gpt-ingoman-network-probe
           echo "certificate_key=${key}"
 
-      - name: Decrypt Bearer and verify IMAN access
+      - name: Decrypt private manifest and validate exact 39-agent fleet
         shell: bash
         run: |
           set -euo pipefail
-          ROOT=/tmp/gpt-iman-secure
+          ROOT=/tmp/gpt-fleet-secure
           key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/envelope-${key}.cms.b64"
+          url="https://raw.githubusercontent.com/OlegKarenkikh/POST_API/gpt-ingoman-network-probe/.gpt/exact-envelope-${key}.cms.b64"
+          cleanup() { rm -rf "$ROOT/work" "$ROOT/source" "$ROOT/payload.json" "$ROOT/envelope.b64" "$ROOT/envelope.cms"; }
+          trap cleanup EXIT
           found=0
-          for i in $(seq 1 180); do
+          for i in $(seq 1 300); do
             nonce=$(date +%s%N)
             code=$(curl -sS -L --max-time 10 -o "$ROOT/envelope.b64" -w '%{http_code}' "${url}?n=${nonce}" || true)
             if [ "$code" = '200' ] && [ -s "$ROOT/envelope.b64" ]; then found=1; break; fi
             sleep 2
           done
-          [ "$found" = '1' ] || { echo 'encrypted_envelope=NOT_RECEIVED'; exit 2; }
+          [ "$found" = '1' ] || { echo 'encrypted_manifest=NOT_RECEIVED'; exit 2; }
           tr -d '\r\n ' < "$ROOT/envelope.b64" | base64 -d > "$ROOT/envelope.cms"
-          ACCESS_TOKEN=$(openssl cms -decrypt -binary -inform DER -in "$ROOT/envelope.cms" -recip "$ROOT/cert.pem" -inkey "$ROOT/key.pem")
+          openssl cms -decrypt -binary -inform DER -in "$ROOT/envelope.cms" \
+            -recip "$ROOT/cert.pem" -inkey "$ROOT/key.pem" > "$ROOT/payload.json"
           rm -f "$ROOT/envelope.b64" "$ROOT/envelope.cms"
-          [ -n "$ACCESS_TOKEN" ] || exit 3
-          auth=(-H "Authorization: Bearer ${ACCESS_TOKEN}")
-          v=$(curl -sS --max-time 30 -o "$ROOT/validate.json" -w '%{http_code}' "${auth[@]}" 'https://ingoman.ru/auth/user/validate' || true)
-          l=$(curl -sS --max-time 30 -o "$ROOT/list.json" -w '%{http_code}' "${auth[@]}" 'https://ingoman.ru/api/v1/agents/list?my_agents=true' || true)
-          echo "validate_user_http=${v}"
-          echo "list_my_agents_http=${l}"
+
           python3 - <<'PY'
-          import json
-          p='/tmp/gpt-iman-secure/list.json'
-          try:
-              d=json.load(open(p))
-              if isinstance(d,list): n=len(d)
-              elif isinstance(d,dict):
-                  x=d.get('agents') or d.get('items') or d.get('data') or []
-                  n=len(x) if isinstance(x,list) else None
-              else: n=None
-              print('agent_count=' + (str(n) if n is not None else 'unknown'))
-          except Exception:
-              print('agent_count=unparsed')
+          import json, os, pathlib, sys, urllib.request, urllib.error, hashlib
+
+          ROOT=pathlib.Path('/tmp/gpt-fleet-secure')
+          payload=json.loads((ROOT/'payload.json').read_text(encoding='utf-8'))
+          token=str(payload.get('access_token') or '')
+          if not token:
+              raise SystemExit('missing access token in decrypted manifest')
+          work=ROOT/'work'; source_root=ROOT/'source'
+          work.mkdir(parents=True,exist_ok=True); source_root.mkdir(parents=True,exist_ok=True)
+
+          def download(url, dest):
+              req=urllib.request.Request(url,headers={'User-Agent':'gpt-fleet-exact-validator/1'})
+              with urllib.request.urlopen(req,timeout=60) as r:
+                  data=r.read()
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              dest.write_bytes(data)
+              return data
+
+          for item in payload.get('private_files') or []:
+              rel=str(item['path'])
+              download(str(item['url']),work/rel)
+
+          source_map={}
+          for idx,item in enumerate(payload.get('source_files') or []):
+              dest=source_root/f'{idx:03d}.txt'
+              download(str(item['url']),dest)
+              key=(str(item['repo']),str(item['ref']),str(item['path']))
+              source_map[key]=(dest,str(item.get('sha') or ''))
+
+          impl=work/'gpt'/'implementations'; scripts=work/'gpt'/'scripts'
+          sys.path.insert(0,str(impl)); sys.path.insert(0,str(scripts))
+          from fleet_registry import ALL_AGENTS, validate_registry
+          from materialize_fleet import SourceResolver
+          from materialize_verified import materialize_verified
+          from agent_lint import lint_config
+
+          class LocalResolver(SourceResolver):
+              def __init__(self):
+                  super().__init__(github_token=None)
+              def fetch(self,repo,ref,path):
+                  item=source_map.get((repo,ref,path))
+                  if item is None:
+                      raise RuntimeError(f'private source missing from encrypted manifest: {repo}@{ref}:{path}')
+                  dest,sha=item
+                  return dest.read_text(encoding='utf-8'),sha
+
+          validate_registry()
+          if len(ALL_AGENTS)!=39:
+              raise SystemExit(f'fleet count mismatch: {len(ALL_AGENTS)}')
+          resolver=LocalResolver()
+          report={'compiler':'verified-v2','count':39,'auth':{},'offline':{},'agents':[]}
+
+          def http_json(method,path,body=None):
+              data=None if body is None else json.dumps(body,ensure_ascii=False).encode('utf-8')
+              req=urllib.request.Request('https://ingoman.ru'+path,data=data,method=method,
+                  headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','User-Agent':'gpt-fleet-exact-validator/1'})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r:
+                      raw=r.read().decode('utf-8','replace'); status=r.status
+              except urllib.error.HTTPError as e:
+                  status=e.code; raw=e.read().decode('utf-8','replace')
+              try: parsed=json.loads(raw) if raw else None
+              except Exception: parsed={'unparsed':raw[:500]}
+              return status,parsed
+
+          auth_status,_=http_json('GET','/auth/user/validate')
+          list_status,list_body=http_json('GET','/api/v1/agents/list?my_agents=true')
+          report['auth']={'validate_user_http':auth_status,'list_http':list_status}
+          if auth_status!=200 or list_status!=200:
+              raise SystemExit(f'IMAN auth failed: validate={auth_status}, list={list_status}')
+
+          offline_fail={}
+          configs=[]
+          for agent in ALL_AGENTS:
+              try:
+                  cfg=materialize_verified(agent,resolver)
+              except Exception as exc:
+                  offline_fail[agent.agent_id]=[f'materialize: {type(exc).__name__}: {exc}']
+                  continue
+              errs=[f for f in lint_config(cfg) if f.severity=='ERROR']
+              if errs:
+                  offline_fail[agent.agent_id]=[f'{f.code}@{f.path}: {f.message}' for f in errs]
+              else:
+                  configs.append((agent,cfg))
+          report['offline']={'materialized':len(configs),'failed':len(offline_fail),'errors':offline_fail}
+
+          for agent,cfg in configs:
+              validation={k:cfg[k] for k in ('agent_id','nodes','edges','entry')}
+              validation['variables']=cfg.get('variables') or {}
+              status,body=http_json('POST','/api/v1/agents/validate',validation)
+              valid=(body.get('valid') if isinstance(body,dict) else None)
+              raw_errors=[]
+              if isinstance(body,dict):
+                  raw_errors=body.get('errors') or body.get('diagnostics') or []
+              safe=[]
+              if isinstance(raw_errors,list):
+                  for err in raw_errors[:25]:
+                      if isinstance(err,dict):
+                          safe.append({k:str(err.get(k))[:500] for k in ('severity','code','path','message','node_id') if err.get(k) is not None})
+                      else:
+                          safe.append({'message':str(err)[:500]})
+              report['agents'].append({'agent_id':agent.agent_id,'family':agent.family,'http':status,'valid':valid,'errors':safe})
+              print(f"VALIDATE {agent.agent_id}: http={status} valid={valid} errors={len(safe)}")
+
+          report_path=ROOT/'report.json'
+          report_path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+          live_ok=sum(1 for x in report['agents'] if x['http']==200 and x['valid'] is not False)
+          live_fail=len(report['agents'])-live_ok
+          print(f"EXACT_SUMMARY offline_ok={len(configs)} offline_fail={len(offline_fail)} live_ok={live_ok} live_fail={live_fail}")
+          # Never print decrypted manifest, private URLs, prompts, configs, or token.
           PY
-          unset ACCESS_TOKEN
-          rm -f "$ROOT/validate.json" "$ROOT/list.json"
-          [ "$v" = '200' ] && [ "$l" = '200' ]
-          echo 'credential_result=ACCESS_CONFIRMED'
+
+      - name: Upload sanitized exact-validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpt-exact-fleet-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/gpt-fleet-secure/report.json
+          if-no-files-found: ignore
+          retention-days: 1
